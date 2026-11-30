@@ -24,8 +24,19 @@ Shaping version of ``click_only_6_port_localization.py``. Differences:
    The trial log (GUI only) shows "Nerr+Correct", and the CSV summary
    has ``n_correct_first_try``.
 2. Larger initiation zone and shorter dwell by default
-   (DEFAULT_IZ_RADIUS_PX = 150, DEFAULT_DWELL_SEC = 0.2).
-3. PARADIGM_NAME is 'click_only_6_port_shaping', so data files, videos,
+   (DEFAULT_IZ_RADIUS_PX = 200, DEFAULT_DWELL_SEC = 0.2), and longer
+   trial timeout (DEFAULT_TRIAL_TIMEOUT_SEC = 16).
+3. The IZ radius shrinks by IZ_SHRINK_STEP_PX (1 px) after each rewarded
+   trial, down to IZ_MIN_RADIUS_PX. Controlled by the checkbox "Shrink IZ
+   after each rewarded trial" (checked by default; can be toggled during
+   the session). Manual rewards do not shrink the IZ. The radius spinner
+   shows the current value and can still be edited. In the HDF5 file:
+     - ``trials/iz_radius_px``: radius in effect when each trial started.
+     - ``task_params/iz_radius_px``: radius at session start (also in the
+       CSV log), and ``task_params/iz_radius_final_px``: at save time.
+     - ``task_params/iz_shrink_enabled`` (at save time),
+       ``iz_shrink_step_px`` and ``iz_min_radius_px``.
+4. PARADIGM_NAME is 'click_only_6_port_shaping', so data files, videos,
    journals and the CSV summary log are kept separate from the parent.
 
 The rest of this docstring is inherited from the parent paradigm.
@@ -339,7 +350,11 @@ MIN_AREA = 247
 # Mask coords are in display-frame space (~640x480 for both webcam and
 # Spinnaker downsampled display). Adjust if SPINNAKER_DISPLAY_WIDTH changes.
 DEFAULT_MASK = [320, 240, 250]           # [cx, cy, radius] in pixels
-DEFAULT_IZ_RADIUS_PX = 150               # IZ radius in display-frame pixels
+DEFAULT_IZ_RADIUS_PX = 200               # Starting IZ radius in display-frame pixels
+DEFAULT_IZ_SHRINK_ENABLED = True         # Shrink IZ after each rewarded trial
+IZ_SHRINK_STEP_PX = 1                    # Radius decrease per rewarded trial
+IZ_MIN_RADIUS_PX = 100                   # Smallest allowed IZ radius
+DEFAULT_TRIAL_TIMEOUT_SEC = 16.0
 DEFAULT_DWELL_SEC = 0.20                  # Time centroid must be in IZ to trigger
 DEFAULT_INCORRECT_POKE_ENDS_TRIAL = False  # Shaping: wrong pokes are ignored
 
@@ -1199,7 +1214,7 @@ class InitiationZoneConfigWidget(QGroupBox):
 
         layout.addWidget(QLabel("IZ radius:"), 0, 0)
         self.iz_radius_spin = QDoubleSpinBox()
-        self.iz_radius_spin.setRange(5.0, 400.0)
+        self.iz_radius_spin.setRange(IZ_MIN_RADIUS_PX, 400.0)
         self.iz_radius_spin.setDecimals(0)
         self.iz_radius_spin.setSingleStep(5.0)
         self.iz_radius_spin.setValue(DEFAULT_IZ_RADIUS_PX)
@@ -1249,6 +1264,10 @@ class InitiationZoneConfigWidget(QGroupBox):
 
     def get_radius(self):
         return float(self.iz_radius_spin.value())
+
+    def shrink_radius(self):
+        """Decrease the radius by one step (limited by the spinner minimum)."""
+        self.iz_radius_spin.setValue(self.get_radius() - IZ_SHRINK_STEP_PX)
 
     def get_dwell_sec(self):
         return float(self.dwell_spin.value())
@@ -2278,6 +2297,8 @@ class Paradigm(QMainWindow):
         self.iz_tracker.set_zone(DEFAULT_MASK[0], DEFAULT_MASK[1],
                                  DEFAULT_IZ_RADIUS_PX)
         self.iz_tracker.set_required_sec(DEFAULT_DWELL_SEC)
+        self._session_start_iz_radius: Optional[float] = None
+        self.current_trial_iz_radius = np.nan
         self._last_iz_ui_update = 0.0
 
         # Poke tracker
@@ -2498,7 +2519,7 @@ class Paradigm(QMainWindow):
         self.trial_timeout_spin.setRange(0.5, 300.0)
         self.trial_timeout_spin.setDecimals(1)
         self.trial_timeout_spin.setSingleStep(0.5)
-        self.trial_timeout_spin.setValue(10.0)
+        self.trial_timeout_spin.setValue(DEFAULT_TRIAL_TIMEOUT_SEC)
         self.trial_timeout_spin.setSuffix(" s")
         self.trial_timeout_spin.setToolTip(
             "If no valid poke stops the sound within this time, the\n"
@@ -2588,6 +2609,18 @@ class Paradigm(QMainWindow):
             "Cannot be changed once the session has started."
         )
 
+        # Shaping: make the IZ progressively smaller.
+        self.iz_shrink_checkbox = QCheckBox(
+            "Shrink IZ after each rewarded trial"
+        )
+        self.iz_shrink_checkbox.setChecked(DEFAULT_IZ_SHRINK_ENABLED)
+        self.iz_shrink_checkbox.setToolTip(
+            f"When checked, the IZ radius decreases by {IZ_SHRINK_STEP_PX} px"
+            f" after each rewarded\ntrial (minimum {IZ_MIN_RADIUS_PX} px). "
+            "Manual rewards do not count.\n\n"
+            "Can be toggled during the session."
+        )
+
         # --- Combined task-parameters group ---
         self.combined_task_group = QGroupBox("Task parameters")
         combined_layout = QVBoxLayout()
@@ -2671,6 +2704,7 @@ class Paradigm(QMainWindow):
 
         iti_row_wrap.setLayout(iti_vbox)
         combined_layout.addWidget(iti_row_wrap)
+        combined_layout.addWidget(self.iz_shrink_checkbox)
 
         self.combined_task_group.setLayout(combined_layout)
 
@@ -3428,6 +3462,12 @@ class Paradigm(QMainWindow):
         self.iz_tracker.set_zone(DEFAULT_MASK[0], DEFAULT_MASK[1],
                                  float(radius))
 
+    def _get_starting_iz_radius(self):
+        """IZ radius at session start (current value if not started)."""
+        if self._session_start_iz_radius is None:
+            return self.iz_config.get_radius()
+        return self._session_start_iz_radius
+
     def _on_dwell_changed(self, dwell_sec):
         self.iz_tracker.set_required_sec(float(dwell_sec))
 
@@ -3666,6 +3706,7 @@ class Paradigm(QMainWindow):
                 print(f"Warning: could not clear video tracking buffers: {e}")
 
         # Configure IZ tracker
+        self._session_start_iz_radius = self.iz_config.get_radius()
         self.iz_tracker.set_zone(
             DEFAULT_MASK[0], DEFAULT_MASK[1], self.iz_config.get_radius()
         )
@@ -3984,6 +4025,7 @@ class Paradigm(QMainWindow):
         self._iz_dwell_last_in = onset_time
         self._iz_dwell_left = False
         self.current_trial_dwell = np.nan
+        self.current_trial_iz_radius = self.iz_tracker.radius
 
         # Start poke tracking
         self.poke_tracker.start_trial(
@@ -4543,6 +4585,7 @@ class Paradigm(QMainWindow):
                 and self._trial_ended_by_port not in self._active_ports
             ),
             'mouse_in_iz_at_end': mouse_in_iz_at_end,
+            'iz_radius_px': float(self.current_trial_iz_radius),
         })
 
         # Mirror the just-completed trial to the crash-safe journal.
@@ -4606,6 +4649,12 @@ class Paradigm(QMainWindow):
         self._iz_dwell_anchor = None
         self._iz_dwell_last_in = None
         self._iz_dwell_left = False
+
+        # Shaping: make the IZ smaller for the next trial. Done after the
+        # trial is closed so this trial's dwell uses a constant radius.
+        if (self.reward_delivered_this_trial
+                and self.iz_shrink_checkbox.isChecked()):
+            self.iz_config.shrink_radius()
 
     # ====================================================================
     # DATA SAVING
@@ -4726,7 +4775,17 @@ class Paradigm(QMainWindow):
                 tp.attrs['trial_selection_rule'] = 'uniform_random_all_ports'
 
                 # IZ params
-                tp.attrs['iz_radius_px'] = float(self.iz_config.get_radius())
+                # Radius at session start; it can change between trials
+                # (see trials/iz_radius_px).
+                tp.attrs['iz_radius_px'] = self._get_starting_iz_radius()
+                tp.attrs['iz_radius_final_px'] = float(
+                    self.iz_config.get_radius()
+                )
+                tp.attrs['iz_shrink_enabled'] = int(
+                    self.iz_shrink_checkbox.isChecked()
+                )
+                tp.attrs['iz_shrink_step_px'] = float(IZ_SHRINK_STEP_PX)
+                tp.attrs['iz_min_radius_px'] = float(IZ_MIN_RADIUS_PX)
                 tp.attrs['iz_dwell_sec'] = float(
                     self.iz_config.get_dwell_sec()
                 )
@@ -5018,6 +5077,13 @@ class Paradigm(QMainWindow):
                     trials.create_dataset(
                         'mouse_in_iz_at_end', data=in_iz_at_end
                     )
+                    # IZ radius in effect when the trial was triggered
+                    trials.create_dataset(
+                        'iz_radius_px',
+                        data=np.array([trial['iz_radius_px']
+                                       for trial in self.trial_data],
+                                      dtype=np.float32)
+                    )
 
                 # --------- /events ---------
                 ev_times, ev_types, ev_ports, ev_trials = \
@@ -5285,7 +5351,7 @@ class Paradigm(QMainWindow):
             'n_trials': n_trials,
             'speaker_set_name': speaker_set_name,
             'active_ports': active_ports_str,
-            'iz_radius_px': f"{self.iz_config.get_radius():.0f}",
+            'iz_radius_px': f"{self._get_starting_iz_radius():.0f}",
             'iz_dwell_sec': f"{self.iz_config.get_dwell_sec():.2f}",
             'trial_timeout_sec': f"{self.trial_timeout_spin.value():.1f}",
             'iti_sec': f"{self.iti_spin.value():.1f}",
