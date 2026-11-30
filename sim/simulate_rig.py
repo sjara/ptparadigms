@@ -7,7 +7,7 @@ Neither the paradigm file nor the phonotaxis package is modified: the
 replacements are patched in at startup, before the paradigm is created.
 
 USAGE
-    python sim/simulate_rig.py PARADIGM_FILE [--mute]
+    python sim/simulate_rig.py PARADIGM_FILE [--mute] [--system-theme]
 
     e.g.  python sim/simulate_rig.py click_only_6_port_shaping.py
 
@@ -21,7 +21,10 @@ A "Rig simulator" window opens next to the paradigm:
     the port's valve open (green). The current trial's target is outlined.
 
 Options
-    --mute   Do not play sounds (everything else, including timing, is kept).
+    --mute          Do not play sounds (everything else, including timing, is
+                    kept).
+    --system-theme  Use the color scheme of the desktop. By default, a light
+                    color scheme is used (as on the rig).
 
 REQUIREMENTS / ASSUMPTIONS
   - phonotaxis on branch joanna_rig (paradigms use arduinomodule_6_port,
@@ -31,6 +34,7 @@ REQUIREMENTS / ASSUMPTIONS
     config.py is not modified. CAMERA_TYPE is forced to 'webcam' and
     HARDWARE_INTERFACE to 'arduino', so the paradigm takes its normal
     hardware path with the simulated devices.
+  - Forcing the light color scheme needs Qt >= 6.8.
   - Paths (DATA_PATH, VIDEO_PATH) still come from the local config.py.
     Sessions save data/video/journal there as on the rig.
 """
@@ -370,6 +374,8 @@ def main():
         description='Run a 6-port paradigm with a simulated camera and Arduino.')
     parser.add_argument('paradigm_file', help='Paradigm script to run')
     parser.add_argument('--mute', action='store_true', help='Do not play sounds')
+    parser.add_argument('--system-theme', action='store_true',
+                        help='Use the desktop color scheme instead of forcing light')
     args = parser.parse_args()
     paradigm_path = os.path.abspath(args.paradigm_file)
 
@@ -395,10 +401,17 @@ def main():
 
     class SimulatedParadigm(paradigm_class):
         def __init__(self, *init_args, **init_kwargs):
+            # Look like the rig even if the desktop uses a dark theme. Done
+            # here because it needs the QApplication (made by create_app) and
+            # must precede the creation of widgets.
+            if not args.system_theme:
+                QtGui.QGuiApplication.styleHints().setColorScheme(
+                    QtCore.Qt.ColorScheme.Light)
+                # The palette is otherwise updated later (asynchronously), and
+                # widgets with stylesheets would keep the dark one.
+                application = QtWidgets.QApplication.instance()
+                application.setPalette(application.style().standardPalette())
             super().__init__(*init_args, **init_kwargs)
-            # The paradigm's own __main__ block maximizes the window; do it
-            # here since that block is not run (create_app calls show()).
-            self.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
             self.setWindowTitle(self.windowTitle() + '  [SIMULATED RIG]')
             self.rig_simulator = RigSimulatorWindow(self, paradigm_globals)
             self.rig_simulator.show()
