@@ -2654,57 +2654,25 @@ class Paradigm(QMainWindow):
         rule_wrap.setLayout(rule_row)
         combined_layout.addWidget(rule_wrap)
 
-        # Trial timeout (sound duration cap)
-        timeout_row_wrap = QGroupBox("Trial timeout (sound duration cap)")
-        timeout_row_wrap.setFlat(True)
-        timeout_row_wrap.setStyleSheet(sub_style)
-        timeout_row = QHBoxLayout()
-        timeout_row.setSpacing(6)
-        timeout_row.addWidget(QLabel("Timeout:"))
-        timeout_row.addWidget(self.trial_timeout_spin)
-        timeout_row.addStretch()
-        timeout_row_wrap.setLayout(timeout_row)
-        combined_layout.addWidget(timeout_row_wrap)
-
-        # Post-poke sound extension
-        post_row_wrap = QGroupBox("Post-poke sound extension")
-        post_row_wrap.setFlat(True)
-        post_row_wrap.setStyleSheet(sub_style)
-        post_row = QHBoxLayout()
-        post_row.setSpacing(6)
-        post_row.addWidget(self.post_poke_sound_checkbox)
-        post_row.addWidget(self.post_poke_sound_spin)
-        post_row.addStretch()
-        post_row_wrap.setLayout(post_row)
-        combined_layout.addWidget(post_row_wrap)
-
-
-        # Bottom row: ITI controls
-        iti_row_wrap = QGroupBox("Inter-trial interval")
-        iti_row_wrap.setFlat(True)
-        iti_row_wrap.setStyleSheet(sub_style)
-        iti_vbox = QVBoxLayout()
-        iti_vbox.setSpacing(4)
-
-        std_iti_row = QHBoxLayout()
-        std_iti_row.setSpacing(6)
-        std_iti_row.addWidget(QLabel("Standard ITI:"))
-        std_iti_row.addWidget(self.iti_spin)
-        std_iti_row.addStretch()
-        iti_vbox.addLayout(std_iti_row)
-
-        err_iti_row = QHBoxLayout()
-        err_iti_row.setSpacing(6)
-        err_iti_row.addWidget(self.error_iti_checkbox)
-        err_iti_row.addWidget(self.error_iti_spin)
-        err_iti_row.addStretch()
-        iti_vbox.addLayout(err_iti_row)
-
-        iti_vbox.addWidget(self.incorrect_ends_trial_checkbox)
-
-        iti_row_wrap.setLayout(iti_vbox)
-        combined_layout.addWidget(iti_row_wrap)
-        combined_layout.addWidget(self.iz_shrink_checkbox)
+        # All other parameters, in a single flat block.
+        params_grid = QGridLayout()
+        params_grid.setHorizontalSpacing(6)
+        params_grid.setVerticalSpacing(6)
+        params_grid.setColumnStretch(2, 1)
+        for row, (label_widget, spin_widget) in enumerate((
+            (QLabel("Trial timeout:"), self.trial_timeout_spin),
+            (QLabel("Standard ITI:"), self.iti_spin),
+            (self.error_iti_checkbox, self.error_iti_spin),
+            (self.post_poke_sound_checkbox, self.post_poke_sound_spin),
+            (self.incorrect_ends_trial_checkbox, None),
+            (self.iz_shrink_checkbox, None),
+        )):
+            if spin_widget is None:
+                params_grid.addWidget(label_widget, row, 0, 1, 3)
+            else:
+                params_grid.addWidget(label_widget, row, 0)
+                params_grid.addWidget(spin_widget, row, 1)
+        combined_layout.addLayout(params_grid)
 
         self.combined_task_group.setLayout(combined_layout)
 
