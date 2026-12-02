@@ -23,9 +23,10 @@ Shaping version of ``click_only_6_port_localization.py``. Differences:
    and ``n_pokes_incorrect_port`` DO include pokes after the reward.
    The trial log (GUI only) shows "Nerr+Correct", and the CSV summary
    has ``n_correct_first_try``.
-2. Larger initiation zone and shorter dwell by default
-   (DEFAULT_IZ_RADIUS_PX = 200, DEFAULT_DWELL_SEC = 0.2), and longer
-   trial timeout (DEFAULT_TRIAL_TIMEOUT_SEC = 16).
+2. Can use a larger initiation zone, which can automatically decrease
+   in size after rewarded trials (see item 3). Shorter dwell by default
+   (DEFAULT_DWELL_SEC = 0.2), and longer trial timeout
+   (DEFAULT_TRIAL_TIMEOUT_SEC = 16).
 3. The IZ radius shrinks by IZ_SHRINK_STEP_PX (1 px) after each rewarded
    trial, down to IZ_MIN_RADIUS_PX. Controlled by the checkbox "Shrink IZ
    after each rewarded trial" (checked by default; can be toggled during
@@ -350,7 +351,7 @@ MIN_AREA = 247
 # Mask coords are in display-frame space (~640x480 for both webcam and
 # Spinnaker downsampled display). Adjust if SPINNAKER_DISPLAY_WIDTH changes.
 DEFAULT_MASK = [320, 240, 250]           # [cx, cy, radius] in pixels
-DEFAULT_IZ_RADIUS_PX = 200               # Starting IZ radius in display-frame pixels
+DEFAULT_IZ_RADIUS_PX = 160               # Starting IZ radius in display-frame pixels
 DEFAULT_IZ_SHRINK_ENABLED = True         # Shrink IZ after each rewarded trial
 IZ_SHRINK_STEP_PX = 1                    # Radius decrease per rewarded trial
 IZ_MIN_RADIUS_PX = 100                   # Smallest allowed IZ radius
