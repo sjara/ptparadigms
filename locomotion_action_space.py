@@ -30,11 +30,13 @@ from phonotaxis import utils
 from phonotaxis import emulator
 from phonotaxis import savedata
 from phonotaxis import config
+from custom_videosources import AravisVideoSource
+from phonotaxis.videosource import CV2VideoSource
 
 # Import locomotor processor
 from locomotion_processor import LocomotionProcessor
 from phonotaxis.videoworkers import ProcessWorker
-from phonotaxis.sharedbuffer import ResultBuffer
+from phonotaxis.resultbus import SharedBuffer
 
 
 try:
@@ -62,8 +64,6 @@ VIDEO_INPUTS = ['Goal']
 ARDUINO_INPUTS = list(config.INPUT_PINS.keys())
 INPUTS = VIDEO_INPUTS + ARDUINO_INPUTS  # Goal, L, R
 OUTPUTS = list(config.OUTPUT_PINS.keys())
-
-
 
 
 class RealTimePlotWidget(QWidget):
@@ -345,8 +345,18 @@ class Paradigm(QMainWindow):
                                                         group='Valve params')
         self.valve_params = self.params.layout_group('Valve params')
 
+        # Camera parameters
+        self.params['cameraFPS'] = gui.NumericParam('Camera FPS', value=210, units='fps',
+                                                    group='Camera params')
+        self.params['cameraExposure'] = gui.NumericParam('Camera exposure', value=2500, units='us',
+                                                         group='Camera params')
+        self.params['cameraGain'] = gui.NumericParam('Camera gain', value=22.0, units='dB',
+                                                     group='Camera params')
+        self.camera_params = self.params.layout_group('Camera params')
+
         # -- Setup layout --
         self.central_widget = QWidget()
+        self.CentralWidget = self.central_widget # Just keeping central_widget as main
         self.setCentralWidget(self.central_widget)
         self.layout = QHBoxLayout(self.central_widget)
 
@@ -370,6 +380,7 @@ class Paradigm(QMainWindow):
         right_col.addWidget(self.loco_params)
         right_col.addWidget(self.valve_params)
         right_col.addWidget(self.sound_params)
+        right_col.addWidget(self.camera_params)
         
         # Show configured save directories in the GUI
         paths_label = QLabel(
@@ -389,7 +400,7 @@ class Paradigm(QMainWindow):
         self.processor = LocomotionProcessor()
         
         # Create a bus-driven ProcessWorker for locomotion analysis
-        loco_result_buffer = ResultBuffer()
+        loco_result_buffer = SharedBuffer()
         self.loco_process_worker = ProcessWorker(
             strategy=self.processor,
             result_buffer=loco_result_buffer,
@@ -440,6 +451,10 @@ class Paradigm(QMainWindow):
         for key in ['velocityThreshold', 'angularVelocityMin', 'angularVelocityMax', 'pointThreshold', 'growthRate', 'shrinkRate', 'smoothingWindow']:
             self.params[key].editWidget.textChanged.connect(self.update_processor_params)
 
+        # Connect GUI parameters to update the camera settings in real-time
+        for key in ['cameraFPS', 'cameraExposure', 'cameraGain']:
+            self.params[key].editWidget.editingFinished.connect(self.update_camera_params)
+
     def _show_message(self, msg):
         self.statusBar().showMessage(str(msg))
         print(msg)
@@ -463,7 +478,26 @@ class Paradigm(QMainWindow):
         loop = getattr(config, 'VIDEO_PLAYBACK_LOOP', False)
         
         if video_source is None:
-            video_source = config.CAMERA_INDEX
+            try:
+                # Try Aravis first, then fall back to USB camera
+                video_source = AravisVideoSource(camera_number=config.CAMERA_INDEX)
+                # video_source = CV2VideoSource(config.CAMERA_INDEX)
+                # Apply GUI defaults as targets before opening
+                video_source.set_fps(float(self.params['cameraFPS'].get_value()))
+                video_source.set_exposure(float(self.params['cameraExposure'].get_value()))
+                video_source.set_gain(float(self.params['cameraGain'].get_value()))
+                if not video_source.open():
+                    raise RuntimeError("Aravis camera failed to open")
+                print("[Paradigm] Using Aravis camera")
+            except Exception as e:
+                print(f"[Paradigm] Aravis init failed: {e}, falling back to USB")
+                # Instantiate CV2VideoSource explicitly and set target values
+                cv2_source = CV2VideoSource(config.CAMERA_INDEX)
+                cv2_source.set_fps(float(self.params['cameraFPS'].get_value()))
+                cv2_source.set_exposure(float(self.params['cameraExposure'].get_value()))
+                cv2_source.set_gain(float(self.params['cameraGain'].get_value()))
+                video_source = cv2_source
+            
             
         self.video_thread = videomodule.VideoThread(
             video_source,
@@ -477,13 +511,19 @@ class Paradigm(QMainWindow):
         self.video_thread.set_threshold(config.DEFAULT_BLACK_THRESHOLD if hasattr(config, 'DEFAULT_BLACK_THRESHOLD') else 128)
         self.video_thread.set_minarea(config.DEFAULT_MINIMUM_AREA if hasattr(config, 'DEFAULT_MINIMUM_AREA') else 4000)
         
-        # Determine actual video dimensions and dynamically scale mask & initzone
-        cap = self.video_thread.cap
-        if cap is not None and cap.isOpened():
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        # Determine actual video dimensions and dynamically scale mask & initzone.
+        # frame_width/frame_height exist on every VideoSource (CV2VideoSource opens
+        # itself lazily to answer); 0 means the source could not report a size.
+        try:
+            width = int(self.video_thread.video_source.frame_width)
+            height = int(self.video_thread.video_source.frame_height)
+        except Exception as e:
+            print(f"[Paradigm] Could not read frame size: {e}")
+            width = height = 0
+        if width > 0 and height > 0:
             cx = width // 2
             cy = height // 2
+            print(f"[Paradigm] Frame size {width}x{height}, center ({cx}, {cy})")
             # Scale mask radius relative to default 250 for 640 width
             radius = int(250 * (width / 640.0))
             mask = [cx, cy, radius]
@@ -515,6 +555,11 @@ class Paradigm(QMainWindow):
 
     def update_image(self, timestamp, frame, points, contour):
         """Slot for video frame widget refresh."""
+        if not hasattr(self, '_camera_initialized_gui'):
+            self._camera_initialized_gui = True
+            self.update_camera_params()
+            self.update_gui_from_camera()
+
         frame_out = self._draw_overlays(frame)
         self.video_widget.display_frame(frame_out, points, contour=contour)
 
@@ -617,6 +662,52 @@ class Paradigm(QMainWindow):
             # Ignore temporary invalid parsing states while user is actively typing
             pass
 
+    def update_gui_from_camera(self):
+        """Update the GUI camera parameters with the actual values from the video source."""
+        if hasattr(self, 'video_thread') and self.video_thread.video_source is not None:
+            source = self.video_thread.video_source
+            try:
+                fps = source.fps
+                exposure = source.exposure
+                gain = source.gain
+                
+                # Block signals temporarily to prevent loop
+                self.params['cameraFPS'].editWidget.blockSignals(True)
+                self.params['cameraExposure'].editWidget.blockSignals(True)
+                self.params['cameraGain'].editWidget.blockSignals(True)
+                
+                if fps > 0:
+                    self.params['cameraFPS'].set_value(np.round(fps,2))
+                if exposure > 0:
+                    self.params['cameraExposure'].set_value(np.round(exposure,2))
+                if gain >= 0:
+                    self.params['cameraGain'].set_value(np.round(gain,2))
+            except Exception as e:
+                print(f"[Paradigm] Failed to query camera parameters: {e}")
+            finally:
+                self.params['cameraFPS'].editWidget.blockSignals(False)
+                self.params['cameraExposure'].editWidget.blockSignals(False)
+                self.params['cameraGain'].editWidget.blockSignals(False)
+
+    def update_camera_params(self):
+        """Sync GUI camera parameters with the active video source."""
+        try:
+            fps = float(self.params['cameraFPS'].get_value())
+            exposure = float(self.params['cameraExposure'].get_value())
+            gain = float(self.params['cameraGain'].get_value())
+            
+            # Apply to video source
+            if hasattr(self, 'video_thread') and self.video_thread.video_source is not None:
+                self.video_thread.video_source.set_fps(fps)
+                self.video_thread.video_source.set_exposure(exposure)
+                self.video_thread.video_source.set_gain(gain)
+                
+                # Query back the actual/coerced settings to update the GUI
+                self.update_gui_from_camera()
+        except (ValueError, TypeError):
+            # Ignore temporary invalid parsing states while user is actively typing
+            pass
+
     def prepare_sounds(self):
         """Re-generate waveforms matching adjustments."""
         duration = self.params['soundDuration'].get_value()
@@ -689,8 +780,9 @@ class Paradigm(QMainWindow):
             self.process_results(next_trial - 1)
             print(self.controller.get_events_one_trial(next_trial - 1, use_names=True))
 
-        # Clear buffers & flags
-        self.processor.reset()
+        # Clear kinematic state & flags (the processor's session log is kept,
+        # rows are stamped with the trial index)
+        self.processor.reset(trial=next_trial)
         self.goal_notified = False
         self._last_points = 0.0
         self.plot_widget.clear_data()
