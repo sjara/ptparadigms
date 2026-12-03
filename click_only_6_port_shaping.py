@@ -351,10 +351,10 @@ MIN_AREA = 247
 # Mask coords are in display-frame space (~640x480 for both webcam and
 # Spinnaker downsampled display). Adjust if SPINNAKER_DISPLAY_WIDTH changes.
 DEFAULT_MASK = [320, 240, 250]           # [cx, cy, radius] in pixels
-DEFAULT_IZ_RADIUS_PX = 160               # Starting IZ radius in display-frame pixels
+DEFAULT_IZ_RADIUS_PX = 120               # Starting IZ radius in display-frame pixels
 DEFAULT_IZ_SHRINK_ENABLED = True         # Shrink IZ after each rewarded trial
 IZ_SHRINK_STEP_PX = 1                    # Radius decrease per rewarded trial
-IZ_MIN_RADIUS_PX = 100                   # Smallest allowed IZ radius
+IZ_MIN_RADIUS_PX = 80                    # Smallest allowed IZ radius
 DEFAULT_TRIAL_TIMEOUT_SEC = 16.0
 DEFAULT_DWELL_SEC = 0.20                  # Time centroid must be in IZ to trigger
 DEFAULT_INCORRECT_POKE_ENDS_TRIAL = False  # Shaping: wrong pokes are ignored
