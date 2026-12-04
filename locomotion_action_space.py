@@ -487,7 +487,7 @@ class Paradigm(QMainWindow):
                 video_source.set_exposure(float(self.params['cameraExposure'].get_value()))
                 video_source.set_gain(float(self.params['cameraGain'].get_value()))
                 if not video_source.open():
-                    raise RuntimeError("Aravis camera failed to open")
+                    raise RuntimeError(f"Aravis camera failed to open ({video_source.last_error})")
                 print("[Paradigm] Using Aravis camera")
             except Exception as e:
                 print(f"[Paradigm] Aravis init failed: {e}, falling back to USB")
@@ -507,6 +507,9 @@ class Paradigm(QMainWindow):
             loop=loop,
             start_paused=isinstance(video_source, str)
         )
+        # Surface capture-thread open failures (otherwise the GUI just shows no video)
+        self.video_thread.camera_error_signal.connect(
+            lambda msg: self.messagebar.collect(f"Camera error: {msg}"))
         # Apply standard settings
         self.video_thread.set_threshold(config.DEFAULT_BLACK_THRESHOLD if hasattr(config, 'DEFAULT_BLACK_THRESHOLD') else 128)
         self.video_thread.set_minarea(config.DEFAULT_MINIMUM_AREA if hasattr(config, 'DEFAULT_MINIMUM_AREA') else 4000)
@@ -868,6 +871,7 @@ if __name__ == "__main__":
     parser.add_argument("--video", type=str, default=None, help="Path to video file for playback testing")
     parser.add_argument("--fps-limit", type=float, default=None, help="FPS limit for video playback (0 or negative for benchmark mode)")
     parser.add_argument("--loop", action="store_true", help="Loop the video file playback")
+    
     args, unknown = parser.parse_known_args()
     
     if args.video:

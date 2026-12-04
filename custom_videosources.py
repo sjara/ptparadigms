@@ -237,19 +237,29 @@ class AravisVideoSource(VideoSource):
         self.camera: Optional[Aravis.Camera] = None
         self.stream: Optional[Aravis.Stream] = None
         self._fps: float = 30.0
+        self.last_error: Optional[str] = None  # why the last open() failed
 
     def open(self) -> bool:
         if self.camera is not None:
             return True
+        self.last_error = None
             
         try:
             Aravis.update_device_list()
+            if self.camera_id is None:
+                self.camera_id = Aravis.get_device_id(self.camera_number)
+            if self.camera_id is None:
+                self.last_error = (f"no Aravis device #{self.camera_number} "
+                                   f"({Aravis.get_n_devices()} device(s) found)")
+                return False
             self.camera = Aravis.Camera.new(self.camera_id)
             if self.camera is None:
+                self.last_error = f"Aravis.Camera.new({self.camera_id!r}) returned None"
                 return False
                 
             self.stream = self.camera.create_stream(None, None)
             if self.stream is None:
+                self.last_error = "create_stream() returned None (camera busy?)"
                 self.release()
                 return False
                 
@@ -268,7 +278,10 @@ class AravisVideoSource(VideoSource):
             self._fps = self.camera.get_frame_rate()
             self.camera.start_acquisition()
             return True
-        except Exception:
+        except Exception as e:
+            # GLib errors here typically mean the device is held by another
+            # process (another paradigm run, SpinView) or was just re-plugged.
+            self.last_error = f"{type(e).__name__}: {e}"
             self.release()
             return False
 
