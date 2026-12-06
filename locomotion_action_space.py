@@ -33,10 +33,8 @@ from phonotaxis import config
 from custom_videosources import AravisVideoSource
 from phonotaxis.videosource import CV2VideoSource
 
-# Import locomotor processor
-from locomotion_processor import LocomotionProcessor
-from phonotaxis.videoworkers import ProcessWorker
-from phonotaxis.resultbus import SharedBuffer
+# Task logic (kinematics come from phonotaxis' shared Kinematics module)
+from locomotion_task import LocomotionTask
 
 
 try:
@@ -54,7 +52,9 @@ DEFAULT_IZ_RADIUS_PX = 150
 SAMPLING_RATE = 44100
 
 # --- Sound IDs ---
-SOUND_ID_TICK = 10     # Point increment sound
+SOUND_ID_TICK = 1000   # Point-increment ticks: SOUND_ID_TICK + points (preloaded bank)
+TICK_FREQ_BASE = 400   # Hz at 0 points
+TICK_FREQ_STEP = 10    # Hz per point
 SOUND_ID_BEACON = 11   # Sound indicating reward is available
 SOUND_ID_REWARD = 12   # Sound played during water delivery
 
@@ -277,7 +277,10 @@ class Paradigm(QMainWindow):
 
         # -- Core state objects --
         self.session_running = False
-        self.controller = controller.SessionController(debug=False)
+        # threaded: the state machine runs on its own thread, so task and video
+        # events reach it without waiting for the GUI (config opt-in for now).
+        self.controller = controller.SessionController(
+            debug=False, threaded=getattr(config, 'THREADED_STATE_MACHINE', False))
         
         # Tracking video display widgetf
         self.video_widget = widgets.VideoWidget(
@@ -396,37 +399,31 @@ class Paradigm(QMainWindow):
         # -- Initialize cameras --
         self.start_video_thread()
 
-        # -- Initialize processing pipeline --
-        self.processor = LocomotionProcessor()
-        
-        # Create a bus-driven ProcessWorker for locomotion analysis
-        loco_result_buffer = SharedBuffer()
-        self.loco_process_worker = ProcessWorker(
-            strategy=self.processor,
-            result_buffer=loco_result_buffer,
-            name='locomotion',
-            bus=self.video_thread.result_bus,
-            subscribe_to='contour_tracker',
-            latest_only=True,
-        )
-        self.video_thread.add_process_worker(self.loco_process_worker)
-        
-        # Goal-tracking state (previously in LocomotionWorker)
-        self.goal_notified = False
+        # -- Task events and display --
+        # 'Goalin' is emitted by the task (once per trial) and forwarded to the
+        # state machine by the router; the GUI only displays.
+        self.goal_router = videomodule.EventRouter(self.video_thread, inputs=VIDEO_INPUTS)
+        self.goal_router.connect_state_machine(self.controller.state_machine)
+        self.goal_reached_display = False
         self._last_points = 0.0
-        
-        # Poll locomotion results on each frame to drive GUI feedback
-        self.video_thread.frame_processed.connect(self._on_loco_state)
+        self.video_thread.task_updated.connect(self._on_task_updated)
 
         # -- Audio interface --
-        self.sound_player = soundmodule.SoundPlayer()
+        # One persistent stream (StreamingSoundPlayer): no stream setup per sound
+        try:
+            self.sound_player = soundmodule.create_player(backend='stream')
+        except Exception as e:
+            self.messagebar.collect(f"Streaming sound player unavailable ({e}); using SoundPlayer.")
+            self.sound_player = soundmodule.SoundPlayer()
+        self.srate = getattr(self.sound_player, 'samplerate', SAMPLING_RATE)
+        self._tick_bank_key = None
         self.sound_player.connect_state_machine(self.controller.state_machine)
 
         # -- State machine --
         self.sm = statematrix.StateMatrix(inputs=INPUTS, outputs=OUTPUTS)
 
-        # Virtual input event offset is 2 because Goal has 2 events (Goalin, Goalout)
-        virtual_event_offset = 2
+        # Video/task events come first (Goalin, Goalout)
+        virtual_event_offset = len(self.goal_router.get_events())
 
         # Hardware connection
         if config.HARDWARE_INTERFACE == 'arduino':
@@ -551,6 +548,11 @@ class Paradigm(QMainWindow):
         self.iz_cy = cy
         
         self.video_thread.frame_processed.connect(self.update_image)
+
+        # Task logic: runs on every Observation, in order, on its own thread.
+        # Added before start() so no observation is missed.
+        self.task = LocomotionTask()
+        self.video_thread.add_task(self.task)
         self.video_thread.start()
 
     def _on_iz_radius_changed(self, radius):
@@ -566,34 +568,30 @@ class Paradigm(QMainWindow):
         frame_out = self._draw_overlays(frame)
         self.video_widget.display_frame(frame_out, points, contour=contour)
 
-    def _on_loco_state(self, timestamp, frame, points, contour):
+    def _on_task_updated(self, name, out):
         """
-        Poll the latest locomotion state from the ProcessWorker's strategy
-        and drive GUI feedback (plot, point sounds, goal detection).
-
-        This runs in the main thread on each frame_processed signal.
-        The actual kinematics computation has already completed GIL-free
-        inside the locomotion ProcessWorker's thread.
+        Display only: newest task output, at the display rate (plot, point ticks,
+        goal message).  The goal event itself is sent by the task, not from here.
         """
-        state = self.processor.get_latest_state()
-        if state is None:
+        if name != self.task.name:
             return
-
-        points_value = state.points
+        v = out.vars
+        if v.get('trial') != self.controller.current_trial:
+            return      # output from before this trial's reset
+        points_value = v['points']
         prev_pts = self._last_points
         self._last_points = points_value
 
-        # Update real-time plot
-        self.plot_widget.update_data(state.to_dict())
+        self.plot_widget.update_data(v)
 
         # Auditory feedback on point increment
         if points_value > prev_pts:
             self.on_point_scored(int(points_value))
 
-        # Goal detection
-        if points_value >= self.processor.point_threshold and not self.goal_notified:
-            self.goal_notified = True
-            self.on_goal_reached()
+        if v['goal_reached'] and not self.goal_reached_display:
+            self.goal_reached_display = True
+            if self.session_running:
+                self.messagebar.collect("Goal threshold reached! Water ports unlocked.")
 
     def _draw_overlays(self, frame):
         """Draw the IZ circle on the (grayscale) display frame."""
@@ -608,7 +606,7 @@ class Paradigm(QMainWindow):
             r = int(self.iz_radius)
             
             # Dynamic visualization depending on goal state
-            if self.goal_notified:
+            if self.goal_reached_display:
                 intensity = 255
                 thickness = 3
             elif getattr(self, 'session_running', False):
@@ -659,7 +657,12 @@ class Paradigm(QMainWindow):
             shrink_rate = int(self.params['shrinkRate'].get_value())
             smoothing_window = int(self.params['smoothingWindow'].get_value())
             
-            self.processor.update_contingency_params(v_thresh, w_min, w_max, p_thresh, growth_rate, shrink_rate, smoothing_window)
+            self.task.command('set_params', velocity_threshold=v_thresh,
+                              angular_velocity_min=w_min, angular_velocity_max=w_max,
+                              point_threshold=p_thresh, growth_rate=growth_rate,
+                              shrink_rate=shrink_rate)
+            if smoothing_window != self.video_thread.kinematics.smoothing_window:
+                self.video_thread.set_kinematics(smoothing_window=smoothing_window)
             self.plot_widget.set_params(v_thresh, w_min, w_max, p_thresh)
         except (ValueError, TypeError):
             # Ignore temporary invalid parsing states while user is actively typing
@@ -717,42 +720,41 @@ class Paradigm(QMainWindow):
         amplitude = self.params['soundAmplitude'].get_value()
         
         # Static chime when reward zone becomes unlocked
-        sound_beacon = soundmodule.Sound(duration=duration, srate=SAMPLING_RATE)
+        sound_beacon = soundmodule.Sound(duration=duration, srate=self.srate)
         sound_beacon.add_tone(600, amplitude, channel='all')
         sound_beacon.apply_rise_fall(0.01, 0.01)
         self.sound_player.set_sound(SOUND_ID_BEACON, sound_beacon)
         
         # Water port reward click
-        sound_reward = soundmodule.Sound(duration=0.5, srate=SAMPLING_RATE)
+        sound_reward = soundmodule.Sound(duration=0.5, srate=self.srate)
         sound_reward.add_tone(1200, amplitude, channel='all')
         sound_reward.apply_rise_fall(0.01, 0.01)
         self.sound_player.set_sound(SOUND_ID_REWARD, sound_reward)
-        pass
+        self._prepare_tick_bank()
+
+    def _prepare_tick_bank(self):
+        """Preload one tick per integer point value (rebuilt only if the threshold changes)."""
+        try:
+            n = int(self.params['pointThreshold'].get_value()) + 1
+        except (ValueError, TypeError):
+            return
+        key = (n, self.srate)
+        if key == self._tick_bank_key:
+            return
+        for p in range(n):
+            tick = soundmodule.Sound(duration=0.06, srate=self.srate)
+            tick.add_tone(TICK_FREQ_BASE + TICK_FREQ_STEP * p, amp=0.1)
+            tick.apply_rise_fall(0.003, 0.003)
+            self.sound_player.set_sound(SOUND_ID_TICK + p, tick)
+        self._tick_bank_key = key
+        self._n_ticks = n
 
     def on_point_scored(self, current_points):
-        """Dynamically generate point-feedback beep."""
+        """Point-feedback beep (pitch rises with points), from the preloaded bank."""
         if not self.session_running:
             return
-            
-        # Frequency scale based on points earned
-        freq = 400 + 10 * current_points
-        tick_sound = soundmodule.Sound(duration=0.06, srate=SAMPLING_RATE)
-        tick_sound.add_tone(freq, amp=0.1)
-        tick_sound.apply_rise_fall(0.003, 0.003)
-        
-        # Load and play on the fly
-        self.sound_player.set_sound(SOUND_ID_TICK, tick_sound)
-        self.sound_player.play(SOUND_ID_TICK)
-        pass
-
-    def on_goal_reached(self):
-        """Locomotor contingency succeeded, trigger virtual event in state machine."""
-        if not self.session_running:
-            return
-        self.messagebar.collect("Goal threshold reached! Water ports unlocked.")
-        
-        # Trigger 'Goalin' virtual input index (0)
-        self.controller.state_machine.process_input(0)
+        p = min(max(int(current_points), 0), getattr(self, '_n_ticks', 1) - 1)
+        self.sound_player.play(SOUND_ID_TICK + p)
 
     def save_to_file(self):
         """Export raw logs, FSM events, parameter values, and kinematics history to HDF5."""
@@ -765,8 +767,10 @@ class Paradigm(QMainWindow):
 
             containers = [
                 self.params, self.controller, self.sm, 
-                self.results, self.video_thread, self.processor
+                self.results, self.video_thread, self.task
             ]
+            if hasattr(self.sound_player, 'append_to_file'):
+                containers.append(self.sound_player)     # per-block DAC log (/soundLog)
             self.savedata_widget.to_file(containers,
                                          subject=subject,
                                          paradigm=PARADIGM_NAME)
@@ -783,10 +787,12 @@ class Paradigm(QMainWindow):
             self.process_results(next_trial - 1)
             print(self.controller.get_events_one_trial(next_trial - 1, use_names=True))
 
-        # Clear kinematic state & flags (the processor's session log is kept,
-        # rows are stamped with the trial index)
-        self.processor.reset(trial=next_trial)
-        self.goal_notified = False
+        # Clear kinematic history, points and the goal latch for the new trial
+        # (the task's session log is kept; rows are stamped with the trial index).
+        # Both take effect at the next frame boundary.
+        self.video_thread.set_kinematics(reset=True)
+        self.task.command('reset', trial=next_trial)
+        self.goal_reached_display = False
         self._last_points = 0.0
         self.plot_widget.clear_data()
         self.update_processor_params()
@@ -861,6 +867,9 @@ class Paradigm(QMainWindow):
         """Graceful thread cleanup on window closing."""
         self.interface.close()
         self.video_thread.stop()
+        self.controller.close_control_thread()
+        if hasattr(self.sound_player, 'close'):
+            self.sound_player.close()
         super().closeEvent(event)
 
 
