@@ -1,14 +1,30 @@
 import cv2
 import numpy as np
 from typing import Optional, Tuple, Union
-from phonotaxis.videosource import VideoSource
+from phonotaxis.videosource import VideoSource, FrameInfo
+from phonotaxis.timing import now_ns
 
 
 class PySpinVideoSource(VideoSource):
-    """PySpin (FLIR Spinnaker) video source implementation for USB3/GigE cameras."""
-    
-    def __init__(self, camera_index: int = 0):
+    """PySpin (FLIR Spinnaker) video source implementation for USB3/GigE cameras.
+
+    Hardware metadata: ``read_frame`` reports the image's timestamp and frame
+    ID from ``GetTimeStamp()`` / ``GetFrameID()`` (for USB3 Vision these come
+    from the image leader and need no camera configuration).  With
+    ``enable_chunks=True`` the camera's Timestamp/FrameID chunk data is also
+    enabled and used when the leader values read 0.  On the Blackfly S the timestamp is in
+    ns on the camera clock and is latched at the start of exposure (to be
+    confirmed with devel/devel_e2e_latency.py).  The framework validates the
+    timestamps at run time and falls back to host time if they are invalid.
+    """
+
+    provides_hw_timestamps = True
+    provides_frame_ids = True
+
+    def __init__(self, camera_index: int = 0, enable_chunks: bool = False):
         super().__init__()
+        self.enable_chunks = enable_chunks
+        self.chunks_enabled = False
         # Lazy import to prevent crash if PySpin SDK is not installed
         try:
             global PySpin
@@ -51,6 +67,9 @@ class PySpinVideoSource(VideoSource):
             
             self._width = int(PySpin.CIntegerPtr(nodemap.GetNode("Width")).GetValue())
             self._height = int(PySpin.CIntegerPtr(nodemap.GetNode("Height")).GetValue())
+
+            if self.enable_chunks:
+                self.chunks_enabled = self._enable_chunk_data(nodemap)
             
             # Apply initial settings if specified
             if self._target_fps is not None:
@@ -70,23 +89,65 @@ class PySpinVideoSource(VideoSource):
             self.release()
             return False
 
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self.cam is None:
-            return False, None
-            
+    @staticmethod
+    def _enable_chunk_data(nodemap) -> bool:
+        """Enable the Timestamp and FrameID chunks. Returns False if not possible."""
         try:
-            image_result = self.cam.GetNextImage(1000)
+            active = PySpin.CBooleanPtr(nodemap.GetNode("ChunkModeActive"))
+            selector = PySpin.CEnumerationPtr(nodemap.GetNode("ChunkSelector"))
+            enable = PySpin.CBooleanPtr(nodemap.GetNode("ChunkEnable"))
+            if not (PySpin.IsWritable(active) and PySpin.IsAvailable(selector)):
+                return False
+            active.SetValue(True)
+            ok = True
+            for name in ("Timestamp", "FrameID"):
+                entry = selector.GetEntryByName(name)
+                if not (PySpin.IsAvailable(entry) and PySpin.IsReadable(entry)):
+                    ok = False
+                    continue
+                selector.SetIntValue(entry.GetValue())
+                if PySpin.IsWritable(enable):
+                    enable.SetValue(True)
+                else:
+                    ok = ok and PySpin.IsReadable(enable) and enable.GetValue()
+            return ok
+        except PySpin.SpinnakerException:
+            return False
+
+    def _grab(self):
+        """Return (frame, hw_timestamp_ns, camera_frame_id, arrival_ns) or None."""
+        image_result = self.cam.GetNextImage(1000)
+        arrival = now_ns()
+        try:
             if image_result.IsIncomplete():
-                image_result.Release()
-                return False, None
-                
+                return None
+            hw = int(image_result.GetTimeStamp())
+            fid = int(image_result.GetFrameID())
+            if self.chunks_enabled and (hw == 0 or fid == 0):
+                chunk = image_result.GetChunkData()
+                hw = hw or int(chunk.GetTimestamp())
+                fid = fid or int(chunk.GetFrameID())
             converted_image = image_result.Convert(PySpin.PixelFormat_BGR8, PySpin.HQ_LINEAR)
             frame = converted_image.GetNDArray().copy()
-            
+            return frame, hw, fid, arrival
+        finally:
             image_result.Release()
-            return True, frame
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        info = self.read_frame()
+        return info.ok, info.image
+
+    def read_frame(self) -> FrameInfo:
+        if self.cam is None:
+            return FrameInfo(False, None, now_ns())
+        try:
+            got = self._grab()
         except PySpin.SpinnakerException:
-            return False, None
+            got = None
+        if got is None:
+            return FrameInfo(False, None, now_ns())
+        frame, hw, fid, arrival = got
+        return FrameInfo(True, frame, arrival, hw_timestamp_ns=hw, camera_frame_id=fid)
 
     def release(self) -> None:
         try:
@@ -216,10 +277,23 @@ class PySpinVideoSource(VideoSource):
 
 
 class AravisVideoSource(VideoSource):
-    """Aravis (glib-gi) video source implementation for generic GigE/USB3 Vision cameras."""
-    
-    def __init__(self, camera_number: int = 0):
+    """Aravis (glib-gi) video source implementation for generic GigE/USB3 Vision cameras.
+
+    Hardware metadata: ``read_frame`` reports ``buffer.get_timestamp()`` (ns,
+    camera clock; for USB3 Vision taken from the image leader, so no camera
+    configuration is needed) and ``buffer.get_frame_id()``.  With
+    ``enable_chunks=True`` the camera's Timestamp/FrameID chunk data is also
+    enabled and ``ChunkTimestamp`` is used when the buffer timestamp reads 0.  The framework validates the timestamps at run time and
+    falls back to host time if they are invalid.
+    """
+
+    provides_hw_timestamps = True
+    provides_frame_ids = True
+
+    def __init__(self, camera_number: int = 0, enable_chunks: bool = False):
         super().__init__()
+        self.enable_chunks = enable_chunks
+        self._chunk_parser = None
         # Lazy import using GObject Introspection
         try:
             global Aravis
@@ -263,7 +337,10 @@ class AravisVideoSource(VideoSource):
                 self.release()
                 return False
                 
-            payload = self.camera.get_payload()
+            if self.enable_chunks:
+                self._chunk_parser = self._enable_chunk_data()
+
+            payload = self.camera.get_payload()   # after chunks: they enlarge the payload
             for _ in range(5):
                 self.stream.push_buffer(Aravis.Buffer.new_allocate(payload))
                 
@@ -285,44 +362,86 @@ class AravisVideoSource(VideoSource):
             self.release()
             return False
 
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self.stream is None or self.camera is None:
-            return False, None
-            
-        buffer = self.stream.timeout_pop_buffer(1000000)
-        if buffer is None:
-            return False, None
-            
+    def _enable_chunk_data(self):
+        """Enable the Timestamp and FrameID chunks; return a chunk parser or None."""
         try:
-            if buffer.get_status() == Aravis.BufferStatus.SUCCESS:
-                data = buffer.get_data()
-                width = buffer.get_image_width()
-                height = buffer.get_image_height()
-                pixel_format = buffer.get_image_pixel_format()
-                
-                if pixel_format == Aravis.PIXEL_FORMAT_MONO_8:
-                    frame = np.frombuffer(data, dtype=np.uint8).reshape((height, width))
-                elif pixel_format in (Aravis.PIXEL_FORMAT_BAYER_RG_8, Aravis.PIXEL_FORMAT_BAYER_BG_8, 
-                                      Aravis.PIXEL_FORMAT_BAYER_GB_8, Aravis.PIXEL_FORMAT_BAYER_GR_8):
-                    raw = np.frombuffer(data, dtype=np.uint8).reshape((height, width))
-                    conversion_map = {
-                        Aravis.PIXEL_FORMAT_BAYER_RG_8: cv2.COLOR_BayerRG2BGR,
-                        Aravis.PIXEL_FORMAT_BAYER_BG_8: cv2.COLOR_BayerBG2BGR,
-                        Aravis.PIXEL_FORMAT_BAYER_GB_8: cv2.COLOR_BayerGB2BGR,
-                        Aravis.PIXEL_FORMAT_BAYER_GR_8: cv2.COLOR_BayerGR2BGR
-                    }
-                    frame = cv2.cvtColor(raw, conversion_map[pixel_format])
-                else:
-                    frame = np.frombuffer(data, dtype=np.uint8)
-                
-                self.stream.push_buffer(buffer)
-                return True, frame
-            else:
-                self.stream.push_buffer(buffer)
-                return False, None
+            self.camera.set_chunk_mode(True)
+            self.camera.set_chunks("Timestamp,FrameID")
+            return self.camera.create_chunk_parser()
+        except Exception as e:  # feature not available on this camera/driver
+            print(f"[AravisVideoSource] chunk data not enabled: {e}")
+            try:
+                self.camera.set_chunk_mode(False)
+            except Exception:
+                pass
+            return None
+
+    def _buffer_metadata(self, buffer):
+        """(hw_timestamp_ns, camera_frame_id) of a buffer; None where unavailable."""
+        try:
+            hw = int(buffer.get_timestamp())
         except Exception:
+            hw = 0
+        try:
+            fid = int(buffer.get_frame_id())
+        except Exception:
+            fid = None
+        if hw == 0 and self._chunk_parser is not None:
+            try:
+                hw = int(self._chunk_parser.get_integer_value(buffer, "ChunkTimestamp"))
+            except Exception:
+                pass
+        return (hw or None), fid
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        info = self.read_frame()
+        return info.ok, info.image
+
+    def read_frame(self) -> FrameInfo:
+        if self.stream is None or self.camera is None:
+            return FrameInfo(False, None, now_ns())
+
+        buffer = self.stream.timeout_pop_buffer(1000000)
+        arrival = now_ns()
+        if buffer is None:
+            return FrameInfo(False, None, arrival)
+        try:
+            frame = self._decode(buffer)
+            if frame is None:
+                return FrameInfo(False, None, arrival)
+            hw, fid = self._buffer_metadata(buffer)
+            return FrameInfo(True, frame, arrival, hw_timestamp_ns=hw, camera_frame_id=fid)
+        finally:
+            # Only give the buffer back once its image and metadata have been read.
             self.stream.push_buffer(buffer)
-            return False, None
+
+    @staticmethod
+    def _decode(buffer) -> Optional[np.ndarray]:
+        """Convert a buffer to an image (a copy), or None if it is not usable."""
+        try:
+            if buffer.get_status() != Aravis.BufferStatus.SUCCESS:
+                return None
+            data = buffer.get_data()
+            width = buffer.get_image_width()
+            height = buffer.get_image_height()
+            pixel_format = buffer.get_image_pixel_format()
+            n = width * height   # the payload can also hold chunk data after the image
+
+            if pixel_format == Aravis.PIXEL_FORMAT_MONO_8:
+                return np.frombuffer(data, dtype=np.uint8, count=n).reshape((height, width)).copy()
+            if pixel_format in (Aravis.PIXEL_FORMAT_BAYER_RG_8, Aravis.PIXEL_FORMAT_BAYER_BG_8,
+                                Aravis.PIXEL_FORMAT_BAYER_GB_8, Aravis.PIXEL_FORMAT_BAYER_GR_8):
+                raw = np.frombuffer(data, dtype=np.uint8, count=n).reshape((height, width))
+                conversion_map = {
+                    Aravis.PIXEL_FORMAT_BAYER_RG_8: cv2.COLOR_BayerRG2BGR,
+                    Aravis.PIXEL_FORMAT_BAYER_BG_8: cv2.COLOR_BayerBG2BGR,
+                    Aravis.PIXEL_FORMAT_BAYER_GB_8: cv2.COLOR_BayerGB2BGR,
+                    Aravis.PIXEL_FORMAT_BAYER_GR_8: cv2.COLOR_BayerGR2BGR
+                }
+                return cv2.cvtColor(raw, conversion_map[pixel_format])
+            return np.frombuffer(data, dtype=np.uint8).copy()
+        except Exception:
+            return None
 
     def release(self) -> None:
         if self.camera is not None:
