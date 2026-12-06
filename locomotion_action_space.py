@@ -52,7 +52,9 @@ DEFAULT_IZ_RADIUS_PX = 150
 SAMPLING_RATE = 44100
 
 # --- Sound IDs ---
-SOUND_ID_TICK = 10     # Point increment sound
+SOUND_ID_TICK = 1000   # Point-increment ticks: SOUND_ID_TICK + points (preloaded bank)
+TICK_FREQ_BASE = 400   # Hz at 0 points
+TICK_FREQ_STEP = 10    # Hz per point
 SOUND_ID_BEACON = 11   # Sound indicating reward is available
 SOUND_ID_REWARD = 12   # Sound played during water delivery
 
@@ -275,7 +277,10 @@ class Paradigm(QMainWindow):
 
         # -- Core state objects --
         self.session_running = False
-        self.controller = controller.SessionController(debug=False)
+        # threaded: the state machine runs on its own thread, so task and video
+        # events reach it without waiting for the GUI (config opt-in for now).
+        self.controller = controller.SessionController(
+            debug=False, threaded=getattr(config, 'THREADED_STATE_MACHINE', False))
         
         # Tracking video display widgetf
         self.video_widget = widgets.VideoWidget(
@@ -404,7 +409,14 @@ class Paradigm(QMainWindow):
         self.video_thread.task_updated.connect(self._on_task_updated)
 
         # -- Audio interface --
-        self.sound_player = soundmodule.SoundPlayer()
+        # One persistent stream (StreamingSoundPlayer): no stream setup per sound
+        try:
+            self.sound_player = soundmodule.create_player(backend='stream')
+        except Exception as e:
+            self.messagebar.collect(f"Streaming sound player unavailable ({e}); using SoundPlayer.")
+            self.sound_player = soundmodule.SoundPlayer()
+        self.srate = getattr(self.sound_player, 'samplerate', SAMPLING_RATE)
+        self._tick_bank_key = None
         self.sound_player.connect_state_machine(self.controller.state_machine)
 
         # -- State machine --
@@ -708,33 +720,41 @@ class Paradigm(QMainWindow):
         amplitude = self.params['soundAmplitude'].get_value()
         
         # Static chime when reward zone becomes unlocked
-        sound_beacon = soundmodule.Sound(duration=duration, srate=SAMPLING_RATE)
+        sound_beacon = soundmodule.Sound(duration=duration, srate=self.srate)
         sound_beacon.add_tone(600, amplitude, channel='all')
         sound_beacon.apply_rise_fall(0.01, 0.01)
         self.sound_player.set_sound(SOUND_ID_BEACON, sound_beacon)
         
         # Water port reward click
-        sound_reward = soundmodule.Sound(duration=0.5, srate=SAMPLING_RATE)
+        sound_reward = soundmodule.Sound(duration=0.5, srate=self.srate)
         sound_reward.add_tone(1200, amplitude, channel='all')
         sound_reward.apply_rise_fall(0.01, 0.01)
         self.sound_player.set_sound(SOUND_ID_REWARD, sound_reward)
-        pass
+        self._prepare_tick_bank()
+
+    def _prepare_tick_bank(self):
+        """Preload one tick per integer point value (rebuilt only if the threshold changes)."""
+        try:
+            n = int(self.params['pointThreshold'].get_value()) + 1
+        except (ValueError, TypeError):
+            return
+        key = (n, self.srate)
+        if key == self._tick_bank_key:
+            return
+        for p in range(n):
+            tick = soundmodule.Sound(duration=0.06, srate=self.srate)
+            tick.add_tone(TICK_FREQ_BASE + TICK_FREQ_STEP * p, amp=0.1)
+            tick.apply_rise_fall(0.003, 0.003)
+            self.sound_player.set_sound(SOUND_ID_TICK + p, tick)
+        self._tick_bank_key = key
+        self._n_ticks = n
 
     def on_point_scored(self, current_points):
-        """Dynamically generate point-feedback beep."""
+        """Point-feedback beep (pitch rises with points), from the preloaded bank."""
         if not self.session_running:
             return
-            
-        # Frequency scale based on points earned
-        freq = 400 + 10 * current_points
-        tick_sound = soundmodule.Sound(duration=0.06, srate=SAMPLING_RATE)
-        tick_sound.add_tone(freq, amp=0.1)
-        tick_sound.apply_rise_fall(0.003, 0.003)
-        
-        # Load and play on the fly
-        self.sound_player.set_sound(SOUND_ID_TICK, tick_sound)
-        self.sound_player.play(SOUND_ID_TICK)
-        pass
+        p = min(max(int(current_points), 0), getattr(self, '_n_ticks', 1) - 1)
+        self.sound_player.play(SOUND_ID_TICK + p)
 
     def save_to_file(self):
         """Export raw logs, FSM events, parameter values, and kinematics history to HDF5."""
@@ -749,6 +769,8 @@ class Paradigm(QMainWindow):
                 self.params, self.controller, self.sm, 
                 self.results, self.video_thread, self.task
             ]
+            if hasattr(self.sound_player, 'append_to_file'):
+                containers.append(self.sound_player)     # per-block DAC log (/soundLog)
             self.savedata_widget.to_file(containers,
                                          subject=subject,
                                          paradigm=PARADIGM_NAME)
@@ -845,6 +867,9 @@ class Paradigm(QMainWindow):
         """Graceful thread cleanup on window closing."""
         self.interface.close()
         self.video_thread.stop()
+        self.controller.close_control_thread()
+        if hasattr(self.sound_player, 'close'):
+            self.sound_player.close()
         super().closeEvent(event)
 
 
