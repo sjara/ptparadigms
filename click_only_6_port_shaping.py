@@ -356,7 +356,7 @@ DEFAULT_IZ_SHRINK_ENABLED = False        # Shrink IZ after each rewarded trial
 IZ_SHRINK_STEP_PX = 1                    # Radius decrease per rewarded trial
 IZ_MIN_RADIUS_PX = 80                    # Smallest allowed IZ radius
 DEFAULT_TRIAL_TIMEOUT_SEC = 10.0
-DEFAULT_DWELL_SEC = 0.50                   # Time centroid must be in IZ to trigger
+DEFAULT_DWELL_SEC = 1.0                   # Time centroid must be in IZ to trigger
 DEFAULT_INCORRECT_POKE_ENDS_TRIAL = False  # Shaping: wrong pokes are ignored
 
 # Arduino inputs/outputs from config
